@@ -136,8 +136,10 @@ fn collect_all() -> Vec<DesktopApp> {
 
     let ext_mime = load_ext_mime();
     let mut mime_exts: HashMap<String, Vec<String>> = HashMap::new();
-    for (ext, mime) in &ext_mime {
-        mime_exts.entry(mime.clone()).or_default().push(ext.clone());
+    for (ext, mimes) in &ext_mime {
+        for mime in mimes {
+            mime_exts.entry(mime.clone()).or_default().push(ext.clone());
+        }
     }
 
     let mut out = Vec::new();
@@ -206,28 +208,30 @@ fn collect_all() -> Vec<DesktopApp> {
 
 // ------------------------------------------------------ mime & associations --
 
-/// ext -> mime: `/usr/share/mime/globs2` when present, else the built-in table.
-fn load_ext_mime() -> HashMap<String, String> {
+/// ext -> mimes (best match first): `/usr/share/mime/globs2` when present,
+/// else the built-in table.
+fn load_ext_mime() -> HashMap<String, Vec<String>> {
     for dir in xdg_data_dirs() {
         let p = dir.join("mime/globs2");
         if let Ok(text) = std::fs::read_to_string(&p) {
             let mut g = parse_globs(&text);
             // Fill gaps from the built-in table.
             for (e, m) in builtin_ext_mime() {
-                g.entry(e).or_insert(m.to_string());
+                g.entry(e).or_insert_with(|| vec![m.to_string()]);
             }
             return g;
         }
     }
     builtin_ext_mime()
         .into_iter()
-        .map(|(e, m)| (e, m.to_string()))
+        .map(|(e, m)| (e, vec![m.to_string()]))
         .collect()
 }
 
 /// Merge association sources into one ordered map.
 /// Priority (high -> low): user `mimeapps.list`, system `mimeapps.list`
-/// dirs in listed order, then `mimeinfo.cache` backfill.
+/// dirs in listed order, `mimeapps.list` in the applications dirs (earlier
+/// dirs first), then `mimeinfo.cache` backfill.
 fn load_mime_assoc() -> MimeApps {
     let mut merged = MimeApps::default();
 
@@ -248,6 +252,17 @@ fn load_mime_assoc() -> MimeApps {
     }
     for (mime, ids) in cache_ids {
         merged.associations.insert(mime, ids);
+    }
+
+    // mimeapps.list inside the applications dirs ($XDG_DATA_DIRS/applications
+    // & co), lower priority than any config-dir mimeapps.list but higher than
+    // mimeinfo.cache. Folded so earlier dirs win over later ones.
+    for dir in applications_dirs().into_iter().rev() {
+        let p = dir.join("mimeapps.list");
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            let parsed = parse_mimeapps(&text);
+            merge_mimeapps(&mut merged, &parsed);
+        }
     }
 
     // System mimeapps.list dirs (everything past the user config dir),
@@ -384,7 +399,7 @@ pub(crate) fn scan_apps() -> Result<Vec<AppInfo>> {
 
 pub(crate) fn apps_for_extension(ext: &str) -> Result<Vec<AppInfo>> {
     let ext_mime = load_ext_mime();
-    let Some(mime) = ext_mime.get(ext) else {
+    let Some(mimes) = ext_mime.get(ext) else {
         return Ok(Vec::new());
     };
     let assoc = load_mime_assoc();
@@ -394,34 +409,38 @@ pub(crate) fn apps_for_extension(ext: &str) -> Result<Vec<AppInfo>> {
 
     let mut out = Vec::new();
     let mut used = HashSet::new();
-    if let Some(ids) = assoc.associations.get(mime) {
-        for id in ids {
-            if assoc
-                .removed
-                .get(mime)
-                .map(|r| r.contains(id))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            // desktop ids may carry a "kde4-" style prefix; match suffix too.
-            let hit = by_id.get(id.as_str()).copied().or_else(|| {
-                all.iter()
-                    .find(|d| d.id.ends_with(id.as_str()) || id.ends_with(d.id.as_str()))
-            });
-            if let Some(d) = hit {
-                if used.insert(d.id.clone()) {
-                    let mut app = d.app.clone();
-                    app.extensions = vec![ext.to_string()];
-                    out.push(app);
+    // Union handlers across every mime type the extension maps to,
+    // best-matching mime first.
+    for mime in mimes {
+        if let Some(ids) = assoc.associations.get(mime.as_str()) {
+            for id in ids {
+                if assoc
+                    .removed
+                    .get(mime.as_str())
+                    .map(|r| r.contains(id))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                // desktop ids may carry a "kde4-" style prefix; match suffix too.
+                let hit = by_id.get(id.as_str()).copied().or_else(|| {
+                    all.iter()
+                        .find(|d| d.id.ends_with(id.as_str()) || id.ends_with(d.id.as_str()))
+                });
+                if let Some(d) = hit {
+                    if used.insert(d.id.clone()) {
+                        let mut app = d.app.clone();
+                        app.extensions = vec![ext.to_string()];
+                        out.push(app);
+                    }
                 }
             }
         }
     }
-    // Fallback: entries advertising the MIME type directly.
+    // Fallback: entries advertising any of the MIME types directly.
     if out.is_empty() {
         for d in &all {
-            if d.entry.mime_types.iter().any(|m| m == mime) && used.insert(d.id.clone()) {
+            if d.entry.mime_types.iter().any(|m| mimes.contains(m)) && used.insert(d.id.clone()) {
                 let mut app = d.app.clone();
                 app.extensions = vec![ext.to_string()];
                 out.push(app);

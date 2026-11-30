@@ -222,26 +222,35 @@ pub fn apply_field_codes(
 
 // ------------------------------------------------- shared-mime-info globs --
 
-/// Parse `globs` / `globs2` text into `ext -> mime`.
+/// Parse `globs` / `globs2` text into `ext -> mimes`.
 ///
-/// Accepts both one-glob-per-line (`text/html:*.html`) and semicolon lists
-/// (`text/html:*.html;*.htm`), plus the optional globs2 `:weight` field.
-/// Only simple `*.ext` globs are indexed; compound suffixes like `*.tar.gz`
-/// are indexed under `tar.gz`.
-pub fn parse_globs(text: &str) -> HashMap<String, String> {
-    let mut out: HashMap<String, (String, u32)> = HashMap::new();
+/// Accepts both shared-mime-info line shapes: legacy `globs`
+/// (`mime-type:glob`, e.g. `text/html:*.html`) and `globs2`
+/// (`weight:mime-type:glob`, e.g. `80:text/html:*.html` — weight first).
+/// Glob fields may be semicolon lists (`*.html;*.htm`). Only simple `*.ext`
+/// globs are indexed; compound suffixes like `*.tar.gz` are indexed under
+/// `tar.gz`.
+///
+/// An extension can map to several mime types (`*.ogg` is both `audio/ogg`
+/// and `video/ogg`); all are kept, best weight first, ties in file order.
+pub fn parse_globs(text: &str) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<(u32, String)>> = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let mut parts = line.splitn(3, ':');
-        let (Some(mime), Some(globs), weight) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
+        let (weight, mime, globs) = match (parts.next(), parts.next(), parts.next()) {
+            // globs2: `weight:mime-type:glob`
+            (Some(w), Some(m), Some(g)) => match w.trim().parse::<u32>() {
+                Ok(w) => (w, m, g),
+                Err(_) => continue,
+            },
+            // legacy globs: `mime-type:glob`
+            (Some(m), Some(g), None) => (50, m, g),
+            _ => continue,
         };
-        let weight: u32 = weight
-            .and_then(|w| w.trim().parse().ok())
-            .unwrap_or(50);
         let mime = mime.trim().to_lowercase();
         for glob in globs.split(';') {
             let glob = glob.trim();
@@ -251,16 +260,24 @@ pub fn parse_globs(text: &str) -> HashMap<String, String> {
             if ext.is_empty() || ext.contains('*') {
                 continue;
             }
-            let ext = ext.to_lowercase();
-            match out.get(&ext) {
-                Some((_, w)) if *w >= weight => {}
-                _ => {
-                    out.insert(ext, (mime.clone(), weight));
-                }
-            }
+            out.entry(ext.to_lowercase())
+                .or_default()
+                .push((weight, mime.clone()));
         }
     }
-    out.into_iter().map(|(k, (m, _))| (k, m)).collect()
+    out.into_iter()
+        .map(|(ext, mut v)| {
+            // Highest weight first; stable sort keeps file order on ties.
+            v.sort_by(|a, b| b.0.cmp(&a.0));
+            let mut seen = std::collections::HashSet::new();
+            let mimes = v
+                .into_iter()
+                .filter(|(_, m)| seen.insert(m.clone()))
+                .map(|(_, m)| m)
+                .collect();
+            (ext, mimes)
+        })
+        .collect()
 }
 
 /// Built-in extension -> MIME fallback for minimal systems without
@@ -509,28 +526,67 @@ Exec=gedit --new-window
 
     #[test]
     fn globs_parse_both_shapes() {
+        // Legacy `globs` lines are `mime-type:glob`; `globs2` lines are
+        // `weight:mime-type:glob`. Semicolon lists are accepted.
         let text = "\
-text/html:*.html
-text/html:*.htm:40
-application/x-tar:*.tar.gz:60
+80:text/html:*.html
+text/html:*.htm
+40:image/png:*.png;*.png32
+50:application/x-tar:*.tar.gz
 # comment
-image/png:*.png
 ";
         let g = parse_globs(text);
-        assert_eq!(g.get("html").map(String::as_str), Some("text/html"));
-        assert_eq!(g.get("htm").map(String::as_str), Some("text/html"));
-        assert_eq!(g.get("png").map(String::as_str), Some("image/png"));
+        assert_eq!(g.get("html"), Some(&vec!["text/html".to_string()]));
+        assert_eq!(g.get("htm"), Some(&vec!["text/html".to_string()]));
+        assert_eq!(g.get("png"), Some(&vec!["image/png".to_string()]));
+        assert_eq!(g.get("png32"), Some(&vec!["image/png".to_string()]));
         assert_eq!(
-            g.get("tar.gz").map(String::as_str),
-            Some("application/x-tar")
+            g.get("tar.gz"),
+            Some(&vec!["application/x-tar".to_string()])
         );
     }
 
     #[test]
     fn globs_weight_wins() {
-        let text = "text/x-a:*.aa:40\ntext/x-b:*.aa:60\n";
+        let text = "40:text/x-a:*.aa\n60:text/x-b:*.aa\n";
         let g = parse_globs(text);
-        assert_eq!(g.get("aa").map(String::as_str), Some("text/x-b"));
+        assert_eq!(
+            g.get("aa"),
+            Some(&vec!["text/x-b".to_string(), "text/x-a".to_string()])
+        );
+    }
+
+    #[test]
+    fn globs2_real_world_lines() {
+        // Regression: real shared-mime-info `globs2` lines put the weight
+        // first (`50:application/rtf:*.rtf`), not last.
+        let g = parse_globs("50:application/rtf:*.rtf\n80:text/html:*.html\n");
+        assert_eq!(g.get("rtf"), Some(&vec!["application/rtf".to_string()]));
+        assert_eq!(g.get("html"), Some(&vec!["text/html".to_string()]));
+    }
+
+    #[test]
+    fn globs_multi_mime_kept_best_first() {
+        // `*.ogg` and `*.ts` really are multi-mime in globs2; every type
+        // must survive so handler lookup can union them.
+        let text = "\
+50:audio/ogg:*.ogg
+50:video/ogg:*.ogg
+50:text/vnd.trolltech.linguist:*.ts
+50:video/mp2t:*.ts
+";
+        let g = parse_globs(text);
+        assert_eq!(
+            g.get("ogg"),
+            Some(&vec!["audio/ogg".to_string(), "video/ogg".to_string()])
+        );
+        assert_eq!(
+            g.get("ts"),
+            Some(&vec![
+                "text/vnd.trolltech.linguist".to_string(),
+                "video/mp2t".to_string()
+            ])
+        );
     }
 
     #[test]

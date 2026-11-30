@@ -1,6 +1,6 @@
 {
   "name": "@totoodev/installed-apps",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Cross-platform installed application scanner (Windows / Linux / macOS) with file-association lookup and PNG icons — Node.js / Bun bindings",
   "main": "index.js",
   "types": "index.d.ts",
@@ -32,12 +32,12 @@
     "packageName": "@totoodev/installed-apps"
   },
   "optionalDependencies": {
-    "@totoodev/installed-apps-win32-x64-msvc": "1.0.0",
-    "@totoodev/installed-apps-win32-arm64-msvc": "1.0.0",
-    "@totoodev/installed-apps-darwin-x64": "1.0.0",
-    "@totoodev/installed-apps-darwin-arm64": "1.0.0",
-    "@totoodev/installed-apps-linux-x64-gnu": "1.0.0",
-    "@totoodev/installed-apps-linux-arm64-gnu": "1.0.0"
+    "@totoodev/installed-apps-win32-x64-msvc": "1.0.1",
+    "@totoodev/installed-apps-win32-arm64-msvc": "1.0.1",
+    "@totoodev/installed-apps-darwin-x64": "1.0.1",
+    "@totoodev/installed-apps-darwin-arm64": "1.0.1",
+    "@totoodev/installed-apps-linux-x64-gnu": "1.0.1",
+    "@totoodev/installed-apps-linux-arm64-gnu": "1.0.1"
   },
   "publishConfig": {
     "access": "public"
